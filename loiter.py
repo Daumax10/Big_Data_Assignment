@@ -1,235 +1,260 @@
 # loiter.py
 """
-Loitering anomaly detection (Anomaly B)
-Adaptive grid sizing for geographic clustering.
+Loitering anomaly detection (Anomaly B).
+Module-level functions are required for ProcessPoolExecutor pickling on Windows.
 """
 
+import gc
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import List, Tuple, Dict, Any, Set
+from collections import defaultdict
+
 from config import (
     LOITERING_PROXIMITY_KM, LOITERING_SOG_KNOTS,
-    LOITERING_DURATION_HOURS
+    LOITERING_DURATION_HOURS, NUM_WORKERS,
 )
 from geo import haversine_distance
+from parsing import stream_valid_rows
 
-
-def detect_loitering_anomalies(
-    mmsi_records: Dict[str, List[Tuple]],
-    proximity_threshold_km: float = LOITERING_PROXIMITY_KM,
-    sog_threshold_knots: float = LOITERING_SOG_KNOTS,
-    loitering_duration_hours: float = LOITERING_DURATION_HOURS,
-) -> List[Dict[str, Any]]:
-    """
-    Anomaly B: Detect two distinct vessels within 500m with SOG <1 knot for >2 hours.
-    
-    Uses adaptive spatial grid sizing based on geographic spread.
-
-    """
-    print("[Loitering] Starting ultra-fast screening...")
-
-    anomalies = []
-    loitering_sec = loitering_duration_hours * 3600
-
-    if len(mmsi_records) < 2:
-        print(f"[Loitering] Only {len(mmsi_records)} vessels. Skipping.")
-        return anomalies
-
-    # FILTER 1: Pre-filter slow vessels & compute positions
-    print("[Loitering] Filter 1: Pre-filtering slow vessels...")
-    slow_vessels_data = {}
-
-    for mmsi, records in mmsi_records.items():
-        slow_records = [
-            (ts, epoch, lat, lon, sog, draught) 
-            for ts, epoch, lat, lon, sog, draught in records 
-            if sog <= sog_threshold_knots
-        ]
-
-        if len(slow_records) >= 2:
-
-            avg_lat = sum(r[2] for r in slow_records) / len(slow_records)
-            avg_lon = sum(r[3] for r in slow_records) / len(slow_records)
-            slow_vessels_data[mmsi] = (slow_records, avg_lat, avg_lon)
-
-    print(f"[Loitering] Found {len(slow_vessels_data)} slow vessels")
-
-    if len(slow_vessels_data) < 2:
-        print("[Loitering] Not enough slow vessels. Skipping.")
-        return anomalies
-
-    # FILTER 2: Adaptive spatial grid
-    print("[Loitering] Filter 2: Adaptive spatial grid...")
-    
-    # Find geographic bounds
-    all_lats = [avg_lat for _, (_, avg_lat, _) in slow_vessels_data.items()]
-    all_lons = [avg_lon for _, (_, _, avg_lon) in slow_vessels_data.items()]
-    
-    min_lat, max_lat = min(all_lats), max(all_lats)
-    min_lon, max_lon = min(all_lons), max(all_lons)
-    
-    lat_span = max_lat - min_lat
-    lon_span = max_lon - min_lon
-    
-    # Adaptive grid size: aim for ~50 cells in each dimension
-    grid_size_lat = max(0.1, lat_span / 7.0)  # Divide into ~7 rows
-    grid_size_lon = max(0.1, lon_span / 7.0)  # Divide into ~7 cols
-    
-    print(f"[Loitering] Geographic bounds: lat [{min_lat:.2f}, {max_lat:.2f}], "
-          f"lon [{min_lon:.2f}, {max_lon:.2f}]")
-    print(f"[Loitering] Grid cell sizes: {grid_size_lat:.3f}° × {grid_size_lon:.3f}°")
-
-
-    spatial_grid: Dict[tuple, List[str]] = {}
-
-    for mmsi, (records, avg_lat, avg_lon) in slow_vessels_data.items():
-        lat_cell = int((avg_lat - min_lat) / grid_size_lat)
-        lon_cell = int((avg_lon - min_lon) / grid_size_lon)
-        grid_cell = (lat_cell, lon_cell)
-
-        if grid_cell not in spatial_grid:
-            spatial_grid[grid_cell] = []
-        spatial_grid[grid_cell].append(mmsi)
-
-    print(f"[Loitering] Built spatial grid with {len(spatial_grid)} cells")
-
-    # Show distribution
-    cell_sizes = sorted([len(mmsis) for mmsis in spatial_grid.values()])
-    print(f"[Loitering] Cell distribution: min={cell_sizes[0]}, "
-          f"median={cell_sizes[len(cell_sizes)//2]}, max={cell_sizes[-1]}")
-    
-    # FILTER 3: Check only adjacent cells
-    print("[Loitering] Filter 3: Checking adjacent cells...")
-
-    checked_pairs: Set[tuple] = set()
-    candidate_pairs = []
-
-    for grid_cell, mmsis_in_cell in spatial_grid.items():
-        if len(mmsis_in_cell) < 2:
-            continue
-
-        lat_cell, lon_cell = grid_cell
-
-        # Get adjacent cells
-        adjacent_mmsis = set(mmsis_in_cell)
-        for dlat in [-1, 0, 1]:
-            for dlon in [-1, 0, 1]:
-                if dlat == 0 and dlon == 0:
-                    continue
-                neighbor_cell = (lat_cell + dlat, lon_cell + dlon)
-                if neighbor_cell in spatial_grid:
-                    adjacent_mmsis.update(spatial_grid[neighbor_cell])
-
-        # Check pairs using pre-computed averages
-        mmsis_list = sorted(list(adjacent_mmsis))
-        for i, mmsi1 in enumerate(mmsis_list):
-            for mmsi2 in mmsis_list[i+1:]:
-                pair_key = tuple(sorted([mmsi1, mmsi2]))
-
-                if pair_key in checked_pairs:
-                    continue
-                checked_pairs.add(pair_key)
-
-
-                rec1, avg_lat1, avg_lon1 = slow_vessels_data[mmsi1]
-                rec2, avg_lat2, avg_lon2 = slow_vessels_data[mmsi2]
-
-                # Distance pre-filter: 50km threshold
-                avg_dist = haversine_distance(avg_lat1, avg_lon1, avg_lat2, avg_lon2)
-                if avg_dist > 50.0:  # Increased from 10km
-                    continue
-
-                candidate_pairs.append((mmsi1, mmsi2, rec1, rec2))
-
-    print(f"[Loitering] Found {len(candidate_pairs)} candidate pairs")
-
-    # FILTER 4: Detailed check
-    if candidate_pairs:
-        print(f"[Loitering] Filter 4: Detail checking {len(candidate_pairs)} candidates...")
-
-        for idx, (mmsi1, mmsi2, rec1, rec2) in enumerate(candidate_pairs):
-            if idx % max(1, len(candidate_pairs) // 10) == 0:
-                print(f"[Loitering]   {idx:,} / {len(candidate_pairs):,}...")
-
-            result = _check_loitering_pair_final(
-                mmsi1, mmsi2, rec1, rec2,
-                proximity_threshold_km, loitering_sec
-            )
-
-            if result:
-                anomalies.append(result)
-
-    print(f"[Loitering] ✓ Complete! Found {len(anomalies)} loitering events")
-    return anomalies
+GRID_CELL_DEG = 0.5
 
 
 def _check_loitering_pair_final(
-    mmsi1: str,
-    mmsi2: str,
-    records1: List[Tuple],
-    records2: List[Tuple],
+    mmsi1: str, mmsi2: str,
+    records1: List[Tuple], records2: List[Tuple],
     proximity_threshold_km: float,
     loitering_sec: int,
+    sog_threshold_knots: float,
 ) -> Dict[str, Any]:
-    """Final proximity check with sampling."""
-
-
-
-
-
+    """Verify one candidate pair — all three conditions per ping."""
     min_epoch = max(records1[0][1], records2[0][1])
     max_epoch = min(records1[-1][1], records2[-1][1])
-    overlap_duration = max_epoch - min_epoch
+    overlap   = max_epoch - min_epoch
 
-
-    if overlap_duration < loitering_sec:
+    if overlap < loitering_sec:
         return None
 
-    # Sample records
-    sample_every_1 = max(1, len(records1) // 20)
-    sample_every_2 = max(1, len(records2) // 20)
-
-    proximity_count = 0
+    s1 = max(1, len(records1) // 20)
+    s2 = max(1, len(records2) // 20)
+    count    = 0
     min_dist = float('inf')
     first_ts = None
-    last_ts = None
+    last_ts  = None
 
-
-    for i in range(0, len(records1), sample_every_1):
-        rec1 = records1[i]
-        ts1, epoch1, lat1, lon1, sog1, _ = rec1
-
+    for i in range(0, len(records1), s1):
+        ts1, epoch1, lat1, lon1, sog1, _ = records1[i]
         if epoch1 < min_epoch or epoch1 > max_epoch:
             continue
-
-        for j in range(0, len(records2), sample_every_2):
-            rec2 = records2[j]
-            ts2, epoch2, lat2, lon2, sog2, _ = rec2
-
-
+        if sog1 >= sog_threshold_knots:
+            continue
+        for j in range(0, len(records2), s2):
+            ts2, epoch2, lat2, lon2, sog2, _ = records2[j]
             if abs(epoch1 - epoch2) > 900:
                 continue
-
-
+            if sog2 >= sog_threshold_knots:
+                continue
             dist = haversine_distance(lat1, lon1, lat2, lon2)
-
             if dist < proximity_threshold_km:
-                proximity_count += 1
+                count += 1
                 min_dist = min(min_dist, dist)
-
                 if first_ts is None:
                     first_ts = ts1
                 last_ts = ts1
 
-
-    if proximity_count >= 3 and min_dist < float('inf'):
+    if count >= 3 and min_dist < float('inf'):
         return {
-            'mmsi_vessel1': mmsi1,
-            'mmsi_vessel2': mmsi2,
-            'anomaly_type': 'loitering',
-            'loitering_start': first_ts,
-            'loitering_end': last_ts,
-            'duration_hours': round(overlap_duration / 3600.0, 2),
-            'proximity_events': proximity_count,
-            'min_distance_km': round(min_dist, 3),
+            'mmsi_vessel1':     mmsi1,
+            'mmsi_vessel2':     mmsi2,
+            'anomaly_type':     'loitering',
+            'loitering_start':  first_ts,
+            'loitering_end':    last_ts,
+            'duration_hours':   round(overlap / 3600.0, 2),
+            'proximity_events': count,
+            'min_distance_km':  round(min_dist, 3),
         }
-
     return None
+
+
+def _check_pair_batch(batch: List[Tuple]) -> List[Dict[str, Any]]:
+    """Process a batch of candidate pairs in a worker process."""
+    results = []
+    for (mmsi1, mmsi2, rec1, rec2, prox_km, loit_sec, sog_thresh) in batch:
+        r = _check_loitering_pair_final(
+            mmsi1, mmsi2, rec1, rec2, prox_km, loit_sec, sog_thresh
+        )
+        if r:
+            results.append(r)
+    return results
+
+
+def _build_candidate_pairs(
+    slow_vessels: Dict[str, Tuple],
+    vessel_positions: Dict[str, Tuple],
+) -> List[Tuple]:
+    """Build candidate pairs using fixed 0.5° spatial grid."""
+    spatial_grid: Dict[tuple, List[str]] = defaultdict(list)
+    for mmsi, (lat, lon) in vessel_positions.items():
+        cell = (int(lat / GRID_CELL_DEG), int(lon / GRID_CELL_DEG))
+        spatial_grid[cell].append(mmsi)
+
+    sizes = [len(v) for v in spatial_grid.values()]
+    if sizes:
+        print(f"[Loitering] Grid: {len(spatial_grid)} cells, "
+              f"max: {max(sizes)}, "
+              f"median: {sorted(sizes)[len(sizes)//2]}")
+
+    checked:    Set[tuple]  = set()
+    candidates: List[Tuple] = []
+
+    for cell, mmsis_in_cell in spatial_grid.items():
+        lat_c, lon_c = cell
+        adjacent: Set[str] = set(mmsis_in_cell)
+        for dlat in [-1, 0, 1]:
+            for dlon in [-1, 0, 1]:
+                if dlat == 0 and dlon == 0:
+                    continue
+                nb = (lat_c + dlat, lon_c + dlon)
+                if nb in spatial_grid:
+                    adjacent.update(spatial_grid[nb])
+
+        if len(adjacent) < 2:
+            continue
+
+        sorted_mmsis = sorted(adjacent)
+        for i, mmsi1 in enumerate(sorted_mmsis):
+            for mmsi2 in sorted_mmsis[i + 1:]:
+                key = (mmsi1, mmsi2)
+                if key in checked:
+                    continue
+                checked.add(key)
+
+                if mmsi1 not in slow_vessels or mmsi2 not in slow_vessels:
+                    continue
+
+                lat1, lon1 = vessel_positions[mmsi1]
+                lat2, lon2 = vessel_positions[mmsi2]
+                if haversine_distance(lat1, lon1, lat2, lon2) > 50.0:
+                    continue
+
+                rec1 = slow_vessels[mmsi1][0]
+                rec2 = slow_vessels[mmsi2][0]
+                candidates.append((mmsi1, mmsi2, rec1, rec2))
+
+    return candidates
+
+
+def detect_loitering_anomalies_streaming(
+    filepath: str,
+    proximity_threshold_km: float = LOITERING_PROXIMITY_KM,
+    sog_threshold_knots:    float = LOITERING_SOG_KNOTS,
+    loitering_duration_hours: float = LOITERING_DURATION_HOURS,
+    num_workers: int = NUM_WORKERS,
+) -> List[Dict[str, Any]]:
+    """Standalone streaming detection — reads file, then parallel pair checks."""
+    print("[Loitering] Phase 1: Collecting slow vessels...")
+    loitering_sec = loitering_duration_hours * 3600
+    slow_data: Dict[str, List] = defaultdict(list)
+    total = 0
+
+    for mmsi, ts_str, epoch, lat, lon, sog, draught in stream_valid_rows(filepath):
+        if sog < sog_threshold_knots:
+            slow_data[mmsi].append((ts_str, epoch, lat, lon, sog, draught))
+        total += 1
+        if total % 2_000_000 == 0:
+            print(f"[Loitering]   {total:,} records, {len(slow_data)} slow vessels")
+            gc.collect()
+
+    print(f"[Loitering] {total:,} records - {len(slow_data)} slow vessels")
+
+    if len(slow_data) < 2:
+        return []
+
+    vessel_positions = {
+        mmsi: (
+            sum(r[2] for r in recs) / len(recs),
+            sum(r[3] for r in recs) / len(recs),
+        )
+        for mmsi, recs in slow_data.items()
+    }
+    slow_with_pos = {
+        mmsi: (recs, *vessel_positions[mmsi])
+        for mmsi, recs in slow_data.items()
+    }
+
+    candidates = _build_candidate_pairs(slow_with_pos, vessel_positions)
+    print(f"[Loitering] {len(candidates):,} candidates")
+    if not candidates:
+        return []
+
+    batch_size = max(1, len(candidates) // (num_workers * 4))
+    batches = [
+        [
+            (m1, m2, r1, r2,
+             proximity_threshold_km, loitering_sec, sog_threshold_knots)
+            for m1, m2, r1, r2 in candidates[i:i + batch_size]
+        ]
+        for i in range(0, len(candidates), batch_size)
+    ]
+
+    anomalies = []
+    with ProcessPoolExecutor(max_workers=num_workers) as ex:
+        for fut in as_completed(
+                {ex.submit(_check_pair_batch, b): b for b in batches}):
+            try:
+                anomalies.extend(fut.result())
+            except Exception as e:
+                print(f"[Loitering] Batch error: {e}")
+
+    print(f"[Loitering] ok {len(anomalies)} loitering events")
+    return anomalies
+
+
+def detect_loitering_from_slow_vessels(
+    slow_vessels_data: Dict[str, List[Tuple]],
+    proximity_threshold_km: float = LOITERING_PROXIMITY_KM,
+    sog_threshold_knots:    float = LOITERING_SOG_KNOTS,
+    loitering_duration_hours: float = LOITERING_DURATION_HOURS,
+    num_workers: int = NUM_WORKERS,
+) -> List[Dict[str, Any]]:
+    """Detection from pre-collected slow vessel records (no file read)."""
+    if len(slow_vessels_data) < 2:
+        return []
+
+    loitering_sec = loitering_duration_hours * 3600
+    vessel_positions = {
+        mmsi: (
+            sum(r[2] for r in recs) / len(recs),
+            sum(r[3] for r in recs) / len(recs),
+        )
+        for mmsi, recs in slow_vessels_data.items()
+    }
+    slow_with_pos = {
+        mmsi: (recs, *vessel_positions[mmsi])
+        for mmsi, recs in slow_vessels_data.items()
+    }
+
+    candidates = _build_candidate_pairs(slow_with_pos, vessel_positions)
+    if not candidates:
+        return []
+
+    batch_size = max(1, len(candidates) // (num_workers * 4))
+    batches = [
+        [
+            (m1, m2, r1, r2,
+             proximity_threshold_km, loitering_sec, sog_threshold_knots)
+            for m1, m2, r1, r2 in candidates[i:i + batch_size]
+        ]
+        for i in range(0, len(candidates), batch_size)
+    ]
+
+    anomalies = []
+    with ProcessPoolExecutor(max_workers=num_workers) as ex:
+        for fut in as_completed(
+                {ex.submit(_check_pair_batch, b): b for b in batches}):
+            try:
+                anomalies.extend(fut.result())
+            except Exception as e:
+                print(f"[Loitering] Batch error: {e}")
+
+    print(f"[Loitering] ok {len(anomalies)} loitering events")
+    return anomalies

@@ -121,7 +121,7 @@ def create_tiny_test_csv(num_records=10000):
             writer.writerow(row)
     
     file_size_mb = os.path.getsize(test_file) / (1024**2)
-    print(f"✓ Created {file_size_mb:.1f}MB test file")
+    print(f"ok Created {file_size_mb:.1f}MB test file")
     print(f"  - 5 vessels")
     print(f"  - {num_records:,} records total")
     print(f"  - Vessels 0 & 1 loitering together (same location, slow speed)\n")
@@ -159,7 +159,7 @@ def run_quick_test():
         from task1 import AISPipeline
         from config import CHUNK_SIZE
     except Exception as e:
-        print(f"❌ Import failed: {e}")
+        print(f"FAIL Import failed: {e}")
         return False
     
     # Use single worker for test
@@ -167,7 +167,7 @@ def run_quick_test():
         pipeline = AISPipeline(num_workers=1, chunk_size=CHUNK_SIZE)
         results = pipeline.process_file(test_dest)
     except Exception as e:
-        print(f"❌ Pipeline failed: {e}")
+        print(f"FAIL Pipeline failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -177,7 +177,7 @@ def run_quick_test():
     print("\n" + "="*70)
     print("QUICK TEST RESULTS")
     print("="*70)
-    print(f"✓ Completed in {elapsed:.2f} seconds")
+    print(f"ok Completed in {elapsed:.2f} seconds")
     print(f"  Records processed: {results['total_records']:,}")
     print(f"  Vessels detected: {results['unique_vessels']}")
     print(f"  Total anomalies: {len(results['anomalies'])}")
@@ -197,7 +197,7 @@ def run_quick_test():
     
     # Check for loitering
     loitering = [a for a in results['anomalies'] if a.get('anomaly_type') == 'loitering']
-    print(f"\n✓ Loitering events found: {len(loitering)}")
+    print(f"\nok Loitering events found: {len(loitering)}")
     
     if loitering:
         print("\nSample loitering events:")
@@ -208,7 +208,7 @@ def run_quick_test():
             print(f"    Proximity events: {event['proximity_events']}")
             print(f"    Min distance: {event['min_distance_km']:.4f}km")
     else:
-        print("\n⚠️  No loitering detected (may be expected for test data)")
+        print("\nWARNING:  No loitering detected (may be expected for test data)")
     
     # Cleanup
     if os.path.exists(test_dest):
@@ -216,7 +216,7 @@ def run_quick_test():
     if os.path.exists(test_file):
         os.remove(test_file)
     
-    print(f"\n✅ QUICK TEST COMPLETED\n")
+    print(f"\nOK QUICK TEST COMPLETED\n")
     return True
 
 
@@ -229,4 +229,4 @@ if __name__ == "__main__":
         print("  python task1.py")
         print("="*70 + "\n")
     else:
-        print("❌ Test failed - fix errors above\n")
+        print("FAIL Test failed - fix errors above\n")

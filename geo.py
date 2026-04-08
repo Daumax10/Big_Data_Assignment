@@ -26,14 +26,14 @@ def is_valid_coordinate(lat: str, lon: str) -> bool:
     try:
         lat_f = float(lat)
         lon_f = float(lon)
-        
+
         if not (-90 <= lat_f <= 90):
             return False
         if not (-180 <= lon_f <= 180):
             return False
         if lat_f == 0.0 and lon_f == 0.0:
             return False
-        
+
         return True
     except (ValueError, TypeError):
         return False

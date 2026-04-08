@@ -80,7 +80,7 @@ def benchmark_pass1_speed():
         results = pipeline.process_file(test_dest)
         elapsed = time.time() - start
         
-        print(f"  ✓ Completed in {elapsed:.2f}s")
+        print(f"  ok Completed in {elapsed:.2f}s")
         print(f"    Pass 1: {results['pass1_seconds']:.2f}s")
         print(f"    Pass 2: {results['pass2_seconds']:.2f}s")
         print(f"    Anomalies: {len(results['anomalies'])}")
@@ -121,9 +121,9 @@ def benchmark_pass2_speed():
     results = pipeline.process_file(test_dest)
     elapsed = time.time() - start
     
-    print(f"\n  ✓ Completed in {elapsed:.2f}s")
+    print(f"\n  ok Completed in {elapsed:.2f}s")
     print(f"    Pass 1: {results['pass1_seconds']:.2f}s (A, C, D)")
-    print(f"    Pass 2: {results['pass2_seconds']:.2f}s (B) ⚡")
+    print(f"    Pass 2: {results['pass2_seconds']:.2f}s (B) ")
     print(f"    Loitering events: {len([a for a in results['anomalies'] if a.get('anomaly_type') == 'loitering'])}")
     print(f"    Memory: {results['max_memory_mb']:.1f}MB")
     print(f"    Throughput: {results['throughput_mb_per_sec']:.2f}MB/s\n")
@@ -144,4 +144,4 @@ if __name__ == "__main__":
     benchmark_pass1_speed()
     benchmark_pass2_speed()
     
-    print("✅ Benchmarking complete!\n")
+    print("OK Benchmarking complete!\n")
